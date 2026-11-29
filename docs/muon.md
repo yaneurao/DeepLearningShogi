@@ -1,9 +1,5 @@
 # Muon とパラメータ別 Optimizer の設定
 
-> このファイルは upstream の説明です。この作業環境では train.py と
-> YaneuraOu-ScriptCollection の grid_search 経由に対応しています。ptl.py の
-> パラメータ別 Optimizer 対応は取り込んでいません。
-
 モデルが公開するフックを使って、一部のパラメータを Muon などの Optimizer に割り当てられます。残りのパラメータは通常の Optimizer が更新します。タグの追加指定を省略すると、通常の Optimizer が全パラメータを担当します。
 
 Muon を使用する場合は、`torch.optim.Muon` を提供する PyTorch と、対象を2次元パラメータとして保持するモデルが必要です。

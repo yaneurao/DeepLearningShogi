@@ -1,16 +1,23 @@
-﻿#include <unordered_set>
+﻿#include <type_traits>
+#include <unordered_set>
+
+#ifdef __linux__
+#include <new>
+#include <sys/mman.h>
+#endif
 
 #include "position.hpp"
 #include "move.hpp"
 #include "generateMoves.hpp"
 #include "dfpn.h"
+#include "mate.h"
 
 using namespace std;
 using namespace ns_dfpn;
 
 int64_t DfPn::HASH_SIZE_MB = 2048;
 int DfPn::draw_ply = INT_MAX;
-const constexpr uint32_t REPEAT = UINT_MAX - 1;
+constexpr uint32_t REPEAT = UINT_MAX - 1;
 
 // --- 詰み将棋探索
 
@@ -21,38 +28,49 @@ void DfPn::dfpn_stop(const bool stop)
 
 // 詰将棋エンジン用のMovePicker
 namespace ns_dfpn {
-	const constexpr size_t MaxCheckMoves = 91;
-
-	template <bool or_node>
-	class MovePicker {
+	class EvasionCheckInfo {
 	public:
-		explicit MovePicker(const Position& pos) {
-			if (or_node) {
-				last_ = generateMoves<CheckAll>(moveList_, pos);
-				if (pos.inCheck()) {
-					// 自玉が王手の場合、逃げる手かつ王手をかける手を生成
-					ExtMove* curr = moveList_;
-					while (curr != last_) {
-						if (!pos.moveIsPseudoLegal<false>(curr->move))
-							curr->move = (--last_)->move;
-						else
-							++curr;
-					}
+		explicit EvasionCheckInfo(const Position& pos)
+			: ksq(pos.kingSquare(oppositeColor(pos.turn()))),
+			  directChecks(ns_mate::directCheckPieceTypes(oppositeColor(pos.turn()), ksq)) {}
+
+		bool givesCheck(const Position& pos, Move move) const {
+			return ns_mate::evasionGivesCheck(pos, move, ksq, directChecks);
+		}
+
+	private:
+		Square ksq;
+		const ns_mate::DirectCheckMasks& directChecks;
+	};
+
+	class EvasionMoveList {
+	public:
+		explicit EvasionMoveList(const Position& pos) {
+			last_ = generateMoves<Evasion>(moveList_, pos);
+			// 盤上の玉以外の手が現れるまでピンの計算を遅らせる。
+			ExtMove* curr = moveList_;
+			while (curr != last_) {
+				const Move move = curr->move;
+				if (move.isDrop()) {
+					++curr;
+				} else if (move.pieceTypeFrom() != King) {
+					break;
+				} else if (ns_mate::kingMoveIsLegal(pos, move)) {
+					++curr;
+				} else {
+					curr->move = (--last_)->move;
 				}
 			}
-			else {
-				last_ = generateMoves<Evasion>(moveList_, pos);
-				// 玉の移動による自殺手と、pinされている駒の移動による自殺手を削除
-				ExtMove* curr = moveList_;
+			if (curr != last_) {
 				const Bitboard pinned = pos.pinnedBB();
-				while (curr != last_) {
-					if (!pos.pseudoLegalMoveIsLegal<false, false>(curr->move, pinned))
+				do {
+					if (!ns_mate::generatedMoveIsLegal(pos, curr->move, pinned))
 						curr->move = (--last_)->move;
 					else
 						++curr;
-				}
+				} while (curr != last_);
 			}
-			assert(size() <= MaxCheckMoves);
+			assert(size() <= ns_mate::MaxCheckMoves);
 		}
 		size_t size() const { return static_cast<size_t>(last_ - moveList_); }
 		ExtMove* begin() { return &moveList_[0]; }
@@ -60,9 +78,12 @@ namespace ns_dfpn {
 		bool empty() const { return size() == 0; }
 
 	private:
-		ExtMove moveList_[MaxCheckMoves];
+		ExtMove moveList_[ns_mate::MaxCheckMoves];
 		ExtMove* last_;
 	};
+
+	template <bool or_node>
+	using MovePicker = std::conditional_t<or_node, ns_mate::CheckMovePicker<false, /*FromPosition=*/true>, EvasionMoveList>;
 }
 
 // 置換表
@@ -76,7 +97,7 @@ TranspositionTable::~TranspositionTable() {
 
 TTEntry& TranspositionTable::LookUp(const Key key, const Hand hand, const uint16_t depth) {
 	auto& entries = tt[key & clusters_mask];
-	uint32_t hash_high = key >> 32;
+	const uint32_t hash_high = key >> 32;
 	return LookUpDirect(entries, hash_high, hand, depth);
 }
 
@@ -181,7 +202,7 @@ TTEntry& TranspositionTable::LookUp(const Position& n) {
 
 // moveを指した後の子ノードのキーを返す
 template <bool or_node>
-void TranspositionTable::GetChildFirstEntry(const Position& n, const Move move, Cluster*& entries, uint32_t& hash_high, Hand& hand) {
+void TranspositionTable::GetChildFirstEntry(const Position& n, const Move move, Cluster*& entries, uint32_t& hash_high, Hand& hand) const {
 	// 手駒は常に先手の手駒で表す
 	if (or_node) {
 		hand = n.hand(n.turn());
@@ -199,7 +220,7 @@ void TranspositionTable::GetChildFirstEntry(const Position& n, const Move move, 
 	else {
 		hand = n.hand(oppositeColor(n.turn()));
 	}
-	Key key = n.getBoardKeyAfter(move);
+	const Key key = n.getBoardKeyAfter(move);
 	entries = &tt[key & clusters_mask];
 	hash_high = key >> 32;
 }
@@ -218,7 +239,7 @@ void TranspositionTable::Resize(int64_t hash_size_mb) {
 	if (hash_size_mb == 16) {
 		hash_size_mb = 4096;
 	}
-	int64_t new_num_clusters = 1LL << msb((hash_size_mb * 1024 * 1024) / sizeof(Cluster));
+	const int64_t new_num_clusters = 1LL << msb((hash_size_mb * 1024 * 1024) / sizeof(Cluster));
 	if (new_num_clusters == num_clusters) {
 		return;
 	}
@@ -231,17 +252,40 @@ void TranspositionTable::Resize(int64_t hash_size_mb) {
 		tt = nullptr;
 	}
 
+#ifdef __linux__
+	constexpr size_t hugePage = 2 * 1024 * 1024;
+	const size_t bytes = new_num_clusters * sizeof(Cluster);
+	tt_raw = std::calloc(1, bytes + hugePage - 1);
+	if (!tt_raw) {
+		num_clusters = 0;
+		clusters_mask = 0;
+		throw std::bad_alloc();
+	}
+	tt = reinterpret_cast<Cluster*>((reinterpret_cast<uintptr_t>(tt_raw) + hugePage - 1) & ~(hugePage - 1));
+	if (madvise(tt, bytes, MADV_HUGEPAGE) == 0) {
+		// 最初の探索でページ確保を待たないよう、初期化時に各ページに書き込む。
+		auto* p = reinterpret_cast<volatile unsigned char*>(tt);
+		for (size_t offset = 0; offset < bytes; offset += hugePage)
+			p[offset] = 0;
+	}
+#else
 	tt_raw = std::calloc(new_num_clusters * sizeof(Cluster) + CacheLineSize, 1);
 	tt = (Cluster*)((uintptr_t(tt_raw) + CacheLineSize - 1) & ~(CacheLineSize - 1));
+#endif
 	clusters_mask = num_clusters - 1;
 }
 
 void TranspositionTable::NewSearch() {
 	++generation;
-	if (generation == 0) generation = 1;
+	if (generation == 0) {
+		// 世代番号を再利用する前に、過去の探索結果をすべて無効化する。
+		if (tt)
+			std::memset(tt, 0, num_clusters * sizeof(Cluster));
+		generation = 1;
+	}
 }
 
-static const constexpr int kInfinitePnDn = 100000000;
+static constexpr int kInfinitePnDn = 100000000;
 
 // 王手の指し手が近接王手か
 FORCE_INLINE bool moveGivesNeighborCheck(const Position& pos, const Move& move)
@@ -279,13 +323,13 @@ FORCE_INLINE bool moveGivesNeighborCheck(const Position& pos, const Move& move)
 // 反証駒を計算(持っている持ち駒を最大数にする(後手の持ち駒を加える))
 FORCE_INLINE u32 dp(const Hand& us, const Hand& them) {
 	u32 dp = 0;
-	u32 pawn = us.exists<HPawn>(); if (pawn > 0) dp += pawn + them.exists<HPawn>();
-	u32 lance = us.exists<HLance>(); if (lance > 0) dp += lance + them.exists<HLance>();
-	u32 knight = us.exists<HKnight>(); if (knight > 0) dp += knight + them.exists<HKnight>();
-	u32 silver = us.exists<HSilver>(); if (silver > 0) dp += silver + them.exists<HSilver>();
-	u32 gold = us.exists<HGold>(); if (gold > 0) dp += gold + them.exists<HGold>();
-	u32 bishop = us.exists<HBishop>(); if (bishop > 0) dp += bishop + them.exists<HBishop>();
-	u32 rook = us.exists<HRook>(); if (rook > 0) dp += rook + them.exists<HRook>();
+	const u32 pawn = us.exists<HPawn>(); if (pawn > 0) dp += pawn + them.exists<HPawn>();
+	const u32 lance = us.exists<HLance>(); if (lance > 0) dp += lance + them.exists<HLance>();
+	const u32 knight = us.exists<HKnight>(); if (knight > 0) dp += knight + them.exists<HKnight>();
+	const u32 silver = us.exists<HSilver>(); if (silver > 0) dp += silver + them.exists<HSilver>();
+	const u32 gold = us.exists<HGold>(); if (gold > 0) dp += gold + them.exists<HGold>();
+	const u32 bishop = us.exists<HBishop>(); if (bishop > 0) dp += bishop + them.exists<HBishop>();
+	const u32 rook = us.exists<HRook>(); if (rook > 0) dp += rook + them.exists<HRook>();
 	return dp;
 }
 
@@ -326,22 +370,21 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 		return;
 	}
 
+	// 指し手のある節点だけで、固定深さの読みと主探索の着手に使う王手情報を求める。
+	const std::conditional_t<or_node, CheckInfo, EvasionCheckInfo> ci(n);
+
 	// 新規節点で固定深さの探索を併用
 	if (entry.num_searched == 0) {
-		if (or_node) {
+		if constexpr (or_node) {
 			// 3手詰みチェック
-			Color us = n.turn();
-			Color them = oppositeColor(us);
-
 			StateInfo si;
 			StateInfo si2;
 
-			const CheckInfo ci(n);
 			for (const auto& ml : move_picker)
 			{
 				const Move& m = ml.move;
 
-				n.doMove(m, si, ci, true);
+				n.doMoveCheck(m, si, ci);
 
 				// 千日手のチェック
 				if (n.isDraw(16) == RepetitionWin) {
@@ -389,16 +432,16 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 					continue;
 				}
 
-				const CheckInfo ci2(n);
+				const EvasionCheckInfo ci2(n);
 				for (const auto& move : move_picker2)
 				{
 					const Move& m2 = move.move;
 
 					// この指し手で逆王手になるなら、不詰めとして扱う
-					if (n.moveGivesCheck(m2, ci2))
+					if (ci2.givesCheck(n, m2))
 						goto NEXT_CHECK;
 
-					n.doMove(m2, si2, ci2, false);
+					n.doMoveNoCheck(m2, si2);
 
 					if (n.mateMoveIn1Ply()) {
 						auto& entry1 = transposition_table.LookUp<true>(n);
@@ -439,16 +482,15 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 			// 2手読みチェック
 			StateInfo si2;
 			// この局面ですべてのevasionを試す
-			const CheckInfo ci2(n);
 			for (const auto& move : move_picker)
 			{
 				const Move& m2 = move.move;
 
 				// この指し手で逆王手になるなら、不詰めとして扱う
-				if (n.moveGivesCheck(m2, ci2))
+				if (ci.givesCheck(n, m2))
 					goto NO_MATE;
 
-				n.doMove(m2, si2, ci2, false);
+				n.doMoveNoCheck(m2, si2);
 
 				if (const Move move = n.mateMoveIn1Ply()) {
 					auto& entry1 = transposition_table.LookUp<true>(n);
@@ -578,7 +620,7 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 		TranspositionTable::Cluster* entries;
 		uint32_t hash_high;
 		Hand hand;
-	} ttkeys[MaxCheckMoves];
+	} ttkeys[ns_mate::MaxCheckMoves];
 
 	for (const auto& move : move_picker) {
 		auto& ttkey = ttkeys[&move - move_picker.begin()];
@@ -588,9 +630,9 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 	while (searchedNode < maxSearchNode && !stop) {
 		++entry.num_searched;
 
-		Move best_move;
-		int thpn_child;
-		int thdn_child;
+		Move best_move = Move::moveNone();
+		int thpn_child = 0;
+		int thdn_child = 0;
 
 		// expand and compute pn(n) and dn(n);
 		if (or_node) {
@@ -612,7 +654,7 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 			u32 rook = UINT_MAX;
 			bool repeat = false; // 最大手数チェック用
 			for (const auto& move : move_picker) {
-				auto& ttkey = ttkeys[&move - move_picker.begin()];
+				const auto& ttkey = ttkeys[&move - move_picker.begin()];
 				const auto& child_entry = transposition_table.LookUpDirect(*ttkey.entries, ttkey.hash_high, ttkey.hand, n.gamePly() + 1);
 				if (child_entry.pn == 0) {
 					// 詰みの場合
@@ -697,13 +739,13 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 					entry.num_searched = REPEAT;
 				else {
 					// 先手が一枚も持っていない種類の先手の持ち駒を反証駒から削除する
-					u32 curr_pawn = entry.hand.template exists<HPawn>(); if (curr_pawn == 0) pawn = 0; else if (pawn < curr_pawn) pawn = curr_pawn;
-					u32 curr_lance = entry.hand.template exists<HLance>(); if (curr_lance == 0) lance = 0; else if (lance < curr_lance) lance = curr_lance;
-					u32 curr_knight = entry.hand.template exists<HKnight>(); if (curr_knight == 0) knight = 0; else if (knight < curr_knight) knight = curr_knight;
-					u32 curr_silver = entry.hand.template exists<HSilver>(); if (curr_silver == 0) silver = 0; else if (silver < curr_silver) silver = curr_silver;
-					u32 curr_gold = entry.hand.template exists<HGold>(); if (curr_gold == 0) gold = 0; else if (gold < curr_gold) gold = curr_gold;
-					u32 curr_bishop = entry.hand.template exists<HBishop>(); if (curr_bishop == 0) bishop = 0; else if (bishop < curr_bishop) bishop = curr_bishop;
-					u32 curr_rook = entry.hand.template exists<HRook>(); if (curr_rook == 0) rook = 0; else if (rook < curr_rook) rook = curr_rook;
+					const u32 curr_pawn = entry.hand.template exists<HPawn>(); if (curr_pawn == 0) pawn = 0; else if (pawn < curr_pawn) pawn = curr_pawn;
+					const u32 curr_lance = entry.hand.template exists<HLance>(); if (curr_lance == 0) lance = 0; else if (lance < curr_lance) lance = curr_lance;
+					const u32 curr_knight = entry.hand.template exists<HKnight>(); if (curr_knight == 0) knight = 0; else if (knight < curr_knight) knight = curr_knight;
+					const u32 curr_silver = entry.hand.template exists<HSilver>(); if (curr_silver == 0) silver = 0; else if (silver < curr_silver) silver = curr_silver;
+					const u32 curr_gold = entry.hand.template exists<HGold>(); if (curr_gold == 0) gold = 0; else if (gold < curr_gold) gold = curr_gold;
+					const u32 curr_bishop = entry.hand.template exists<HBishop>(); if (curr_bishop == 0) bishop = 0; else if (bishop < curr_bishop) bishop = curr_bishop;
+					const u32 curr_rook = entry.hand.template exists<HRook>(); if (curr_rook == 0) rook = 0; else if (rook < curr_rook) rook = curr_rook;
 					// 反証駒に子局面の証明駒の積集合を設定
 					entry.hand.set(pawn | lance | knight | silver | gold | bishop | rook);
 					//cout << entry.hand.value() << endl;
@@ -733,7 +775,7 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 			u32 rook = 0;
 			bool all_mate = true;
 			for (const auto& move : move_picker) {
-				auto& ttkey = ttkeys[&move - move_picker.begin()];
+				const auto& ttkey = ttkeys[&move - move_picker.begin()];
 				const auto& child_entry = transposition_table.LookUpDirect(*ttkey.entries, ttkey.hash_high, ttkey.hand, n.gamePly() + 1);
 				if (all_mate) {
 					if (child_entry.pn == 0) {
@@ -804,6 +846,7 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 					best_dn = child_entry.dn;
 					best_pn = child_entry.pn;
 					best_move = move;
+					best_num_search = child_entry.num_searched;
 				}
 				else if (child_entry.dn < second_best_dn) {
 					second_best_dn = child_entry.dn;
@@ -815,13 +858,13 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 				//cout << n.toSFEN() << " and" << endl;
 				//cout << bitset<32>(entry.hand.value()) << endl;
 				// 証明駒に子局面の証明駒の和集合を設定
-				u32 curr_pawn = entry.hand.template exists<HPawn>(); if (pawn > curr_pawn) pawn = curr_pawn;
-				u32 curr_lance = entry.hand.template exists<HLance>(); if (lance > curr_lance) lance = curr_lance;
-				u32 curr_knight = entry.hand.template exists<HKnight>(); if (knight > curr_knight) knight = curr_knight;
-				u32 curr_silver = entry.hand.template exists<HSilver>(); if (silver > curr_silver) silver = curr_silver;
-				u32 curr_gold = entry.hand.template exists<HGold>(); if (gold > curr_gold) gold = curr_gold;
-				u32 curr_bishop = entry.hand.template exists<HBishop>(); if (bishop > curr_bishop) bishop = curr_bishop;
-				u32 curr_rook = entry.hand.template exists<HRook>(); if (rook > curr_rook) rook = curr_rook;
+				const u32 curr_pawn = entry.hand.template exists<HPawn>(); if (pawn > curr_pawn) pawn = curr_pawn;
+				const u32 curr_lance = entry.hand.template exists<HLance>(); if (lance > curr_lance) lance = curr_lance;
+				const u32 curr_knight = entry.hand.template exists<HKnight>(); if (knight > curr_knight) knight = curr_knight;
+				const u32 curr_silver = entry.hand.template exists<HSilver>(); if (silver > curr_silver) silver = curr_silver;
+				const u32 curr_gold = entry.hand.template exists<HGold>(); if (gold > curr_gold) gold = curr_gold;
+				const u32 curr_bishop = entry.hand.template exists<HBishop>(); if (bishop > curr_bishop) bishop = curr_bishop;
+				const u32 curr_rook = entry.hand.template exists<HRook>(); if (rook > curr_rook) rook = curr_rook;
 				entry.hand.set(pawn | lance | knight | silver | gold | bishop | rook);
 				//cout << bitset<32>(entry.hand.value()) << endl;
 				// 後手が一枚も持っていない種類の先手の持ち駒を証明駒に設定する
@@ -843,7 +886,12 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 
 		StateInfo state_info;
 		//cout << n.toSFEN() << "," << best_move.toUSI() << endl;
-		n.doMove(best_move, state_info);
+		if constexpr (or_node)
+			n.doMoveCheck(best_move, state_info, ci);
+		else if (ci.givesCheck(n, best_move))
+			n.doMoveCheck(best_move, state_info, CheckInfo(n));
+		else
+			n.doMoveNoCheck(best_move, state_info);
 		++searchedNode;
 		dfpn_inner<!or_node>(n, thpn_child, thdn_child/*, inc_flag*/, maxDepth, searchedNode);
 		n.undoMove(best_move);
@@ -851,7 +899,7 @@ void DfPn::dfpn_inner(Position& n, const int thpn, const int thdn/*, bool inc_fl
 }
 
 // 詰みの手返す
-Move DfPn::dfpn_move(Position& pos) {
+Move DfPn::dfpn_move(const Position& pos) {
 	MovePicker<true> move_picker(pos);
 	for (const auto& move : move_picker) {
 		const auto& child_entry = transposition_table.LookUpChildEntry<true>(pos, move);
@@ -880,6 +928,7 @@ int DfPn::get_pv_inner(Position& pos, std::vector<Move>& pv) {
 				switch (pos.isDraw(256)) {
 				case NotRepetition:
 				case RepetitionSuperior:
+				case RepetitionInferior:
 				{
 					pv.emplace_back(move);
 					const auto depth = get_pv_inner<false>(pos, pv);
@@ -897,18 +946,19 @@ int DfPn::get_pv_inner(Position& pos, std::vector<Move>& pv) {
 		// ANDノードでは詰みまでが最大手数となる手を選ぶ
 		int max_depth = 0;
 		std::vector<Move> max_pv;
+		std::vector<Move> tmp_pv;
 		MovePicker<false> move_picker(pos);
 		for (const auto& move : move_picker) {
 			const auto& child_entry = transposition_table.LookUpChildEntry<false>(pos, move);
 			if (child_entry.pn == 0) {
-				std::vector<Move> tmp_pv{ move };
+				tmp_pv.assign(1, move);
 				StateInfo state_info;
 				pos.doMove(move, state_info);
 				int depth = -kInfinitePnDn;
 				if (child_entry.dn == kInfinitePnDn + 2) {
 					if (!pos.inCheck()) {
 						// 1手詰みチェック
-						Move mate1ply = pos.mateMoveIn1Ply();
+						const Move mate1ply = pos.mateMoveIn1Ply();
 						if (mate1ply) {
                             depth = 1;
                             tmp_pv.emplace_back(mate1ply);
@@ -927,12 +977,12 @@ int DfPn::get_pv_inner(Position& pos, std::vector<Move>& pv) {
 
 				if (depth > max_depth) {
 					max_depth = depth;
-					max_pv = std::move(tmp_pv);
+					max_pv.swap(tmp_pv);
 				}
 			}
 		}
 		if (max_depth > 0) {
-			std::copy(max_pv.begin(), max_pv.end(), std::back_inserter(pv));
+			pv.insert(pv.end(), max_pv.begin(), max_pv.end());
 			return max_depth + 1;
 		}
 	}
@@ -943,13 +993,19 @@ int DfPn::get_pv_inner(Position& pos, std::vector<Move>& pv) {
 std::tuple<std::string, int, Move> DfPn::get_pv(Position& pos) {
 	std::vector<Move> pv;
 	const auto depth = get_pv_inner<true>(pos, pv);
+	if (pv.empty()) {
+		// Preserve the mating move even when the PV cannot be reconstructed.
+		const Move best_move = dfpn_move(pos);
+		return std::make_tuple(best_move ? best_move.toUSI() : std::string(), 0, best_move);
+	}
 	const Move& best_move = pv[0];
-	std::stringstream ss;
-	ss << best_move.toUSI();
-	for (size_t i = 1; i < pv.size(); i++)
-		ss << " " << pv[i].toUSI();
+	std::string pv_text = best_move.toUSI();
+	for (size_t i = 1; i < pv.size(); i++) {
+		pv_text += ' ';
+		pv_text += pv[i].toUSI();
+	}
 
-	return std::make_tuple(ss.str(), depth, best_move);
+	return std::make_tuple(std::move(pv_text), depth, best_move);
 }
 
 void DfPn::init()
@@ -963,9 +1019,13 @@ bool DfPn::dfpn(Position& r) {
 	transposition_table.NewSearch();
 
 	searchedNode = 0;
+	// 最大手数を超える1手詰みは認めない。
+	if (r.gamePly() >= draw_ply)
+		return false;
+
 	if (!r.inCheck()) {
 		// 1手詰みチェック
-		Move mate1ply = r.mateMoveIn1Ply();
+		const Move mate1ply = r.mateMoveIn1Ply();
 		if (mate1ply) {
 			auto& child_entry = transposition_table.LookUpChildEntry<true>(r, mate1ply);
 			child_entry.pn = 0;

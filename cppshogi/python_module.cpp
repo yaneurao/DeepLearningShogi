@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
@@ -113,8 +114,16 @@ std::vector<TrainingData> trainingData;
 // 重複チェック用 局面に対応するtrainingDataのインデックスを保持
 std::unordered_map<HuffmanCodedPos, unsigned int> duplicates;
 
+std::ofstream hcpe3_cache_writer;
+std::vector<size_t> hcpe3_cache_writer_pos;
+size_t hcpe3_cache_writer_num = 0;
+std::string hcpe3_cache_writer_path;
+
 void __hcpe3_create_cache(const std::string& filepath) {
     std::ofstream ofs(filepath, std::ios::binary);
+    if (!ofs) {
+        throw std::runtime_error("failed to open output hcpe3 cache: " + filepath);
+    }
 
     // インデックス部
     // 局面数
@@ -138,14 +147,16 @@ void __hcpe3_create_cache(const std::string& filepath) {
         ofs.write((const char*)&body, sizeof(body));
 
         for (const auto kv : hcpe3.candidates) {
-            Hcpe3CacheCandidate candidate{
-                kv.first,
-                kv.second
-            };
+            Hcpe3CacheCandidate candidate{};
+            candidate.move16 = kv.first;
+            candidate.prob = kv.second;
             ofs.write((const char*)&candidate, sizeof(candidate));
         }
     }
     ofs.close();
+    if (!ofs) {
+        throw std::runtime_error("failed to write or close output hcpe3 cache: " + filepath);
+    }
 
     // メモリ開放
     // trainingDataを開放してしまうため、キャッシュを作成した場合、データはキャッシュから読み込むこと
@@ -153,6 +164,98 @@ void __hcpe3_create_cache(const std::string& filepath) {
     trainingData.shrink_to_fit();
     duplicates.clear();
     std::unordered_map<HuffmanCodedPos, unsigned int>(duplicates).swap(duplicates);
+}
+
+// hcpe3キャッシュのストリーミング書き込みを開始する
+void __hcpe3_cache_write_start(const std::string& filepath, const size_t num) {
+    if (hcpe3_cache_writer.is_open()) {
+        throw std::runtime_error("hcpe3 cache writer is already open");
+    }
+    if (!trainingData.empty()) {
+        throw std::runtime_error("training data must be empty before starting hcpe3 cache writer");
+    }
+
+    hcpe3_cache_writer.open(filepath, std::ios::binary);
+    if (!hcpe3_cache_writer) {
+        throw std::runtime_error("failed to open output hcpe3 cache: " + filepath);
+    }
+    hcpe3_cache_writer_num = num;
+    hcpe3_cache_writer_path = filepath;
+    hcpe3_cache_writer_pos.clear();
+    hcpe3_cache_writer_pos.reserve(num);
+
+    hcpe3_cache_writer.write((const char*)&num, sizeof(num));
+    hcpe3_cache_writer.seekp(sizeof(num) + sizeof(size_t) * num, std::ios_base::beg);
+    if (!hcpe3_cache_writer) {
+        throw std::runtime_error("failed to initialize output hcpe3 cache: " + filepath);
+    }
+}
+
+// trainingDataをキャッシュへ追記し、次のバッチのために解放する
+void __hcpe3_cache_write() {
+    if (!hcpe3_cache_writer.is_open()) {
+        throw std::runtime_error("hcpe3 cache writer is not open");
+    }
+    if (trainingData.size() > hcpe3_cache_writer_num - hcpe3_cache_writer_pos.size()) {
+        throw std::runtime_error("too many positions for output hcpe3 cache: " + hcpe3_cache_writer_path);
+    }
+
+    for (const auto& hcpe3 : trainingData) {
+        const auto pos = hcpe3_cache_writer.tellp();
+        if (pos < 0) {
+            throw std::runtime_error("failed to get output hcpe3 cache position: " + hcpe3_cache_writer_path);
+        }
+        hcpe3_cache_writer_pos.emplace_back(static_cast<size_t>(pos));
+
+        Hcpe3CacheBody body{
+            hcpe3.hcp,
+            hcpe3.value,
+            hcpe3.result,
+            hcpe3.count
+        };
+        hcpe3_cache_writer.write((const char*)&body, sizeof(body));
+        for (const auto kv : hcpe3.candidates) {
+            Hcpe3CacheCandidate candidate{};
+            candidate.move16 = kv.first;
+            candidate.prob = kv.second;
+            hcpe3_cache_writer.write((const char*)&candidate, sizeof(candidate));
+        }
+    }
+    if (!hcpe3_cache_writer) {
+        throw std::runtime_error("failed to write output hcpe3 cache: " + hcpe3_cache_writer_path);
+    }
+
+    // vectorの領域は次のバッチで再利用し、各局面の候補手だけを解放する
+    trainingData.clear();
+}
+
+// インデックスを書き込み、hcpe3キャッシュを完成させる
+void __hcpe3_cache_write_end() {
+    if (!hcpe3_cache_writer.is_open()) {
+        throw std::runtime_error("hcpe3 cache writer is not open");
+    }
+    if (!trainingData.empty()) {
+        throw std::runtime_error("unwritten training data remains for output hcpe3 cache: " + hcpe3_cache_writer_path);
+    }
+    if (hcpe3_cache_writer_pos.size() != hcpe3_cache_writer_num) {
+        throw std::runtime_error("unexpected position count for output hcpe3 cache: " + hcpe3_cache_writer_path);
+    }
+
+    hcpe3_cache_writer.seekp(sizeof(hcpe3_cache_writer_num), std::ios_base::beg);
+    hcpe3_cache_writer.write(
+        (const char*)hcpe3_cache_writer_pos.data(),
+        sizeof(size_t) * hcpe3_cache_writer_pos.size()
+    );
+    hcpe3_cache_writer.close();
+    if (!hcpe3_cache_writer) {
+        throw std::runtime_error("failed to finalize output hcpe3 cache: " + hcpe3_cache_writer_path);
+    }
+
+    hcpe3_cache_writer_pos.clear();
+    hcpe3_cache_writer_pos.shrink_to_fit();
+    hcpe3_cache_writer_num = 0;
+    hcpe3_cache_writer_path.clear();
+    trainingData.shrink_to_fit();
 }
 
 // hcpe3キャッシュ
@@ -177,27 +280,42 @@ void read_hcpe3_cache(std::ifstream& ifs, char* buffer, const std::streamsize si
 size_t __hcpe3_load_cache(const std::string& filepath) {
     close_hcpe3_cache();
     cache = new std::ifstream(filepath, std::ios::binary);
+    const auto fail = [&filepath](const char* message) {
+        close_hcpe3_cache();
+        throw std::runtime_error(message + filepath);
+    };
 
     if (!*cache) {
-        close_hcpe3_cache();
-        throw std::runtime_error("failed to open hcpe3 cache: " + filepath);
+        fail("failed to open hcpe3 cache: ");
     }
 
     size_t num = 0;
     read_hcpe3_cache(*cache, (char*)&num, sizeof(num), "failed to read hcpe3 cache header: " + filepath);
-    cache_pos.resize(num + 1);
-    read_hcpe3_cache(*cache, (char*)cache_pos.data(), sizeof(size_t) * num, "failed to read hcpe3 cache index: " + filepath);
     cache->seekg(0, std::ios_base::end);
     const auto endPos = cache->tellg();
     if (endPos < 0) {
-        close_hcpe3_cache();
-        throw std::runtime_error("failed to get hcpe3 cache size: " + filepath);
+        fail("failed to get hcpe3 cache size: ");
     }
-    cache_pos[num] = static_cast<size_t>(endPos);
+    const size_t fileSize = static_cast<size_t>(endPos);
+    if (num > (fileSize - sizeof(num)) / sizeof(size_t)) {
+        fail("invalid hcpe3 cache index size: ");
+    }
+    const size_t dataBegin = sizeof(num) + sizeof(size_t) * num;
+    cache_pos.resize(num + 1);
+    cache->seekg(sizeof(num), std::ios_base::beg);
+    read_hcpe3_cache(*cache, (char*)cache_pos.data(), sizeof(size_t) * num, "failed to read hcpe3 cache index: " + filepath);
+    cache_pos[num] = fileSize;
+    // Validate once at load time so both cache readers can keep their hot paths unchanged.
+    constexpr size_t maxRecordSize = sizeof(Hcpe3CacheBody) + sizeof(Hcpe3CacheCandidate) * MaxLegalMoves;
     for (size_t i = 0; i < num; i++) {
-        if (cache_pos[i] > cache_pos[i + 1]) {
-            close_hcpe3_cache();
-            throw std::runtime_error("invalid hcpe3 cache index order: " + filepath);
+        if (cache_pos[i] < dataBegin || cache_pos[i] > cache_pos[i + 1]) {
+            fail("invalid hcpe3 cache index order: ");
+        }
+        const size_t recordSize = cache_pos[i + 1] - cache_pos[i];
+        if (recordSize < sizeof(Hcpe3CacheBody)
+            || recordSize > maxRecordSize
+            || (recordSize - sizeof(Hcpe3CacheBody)) % sizeof(Hcpe3CacheCandidate) != 0) {
+            fail("invalid hcpe3 cache record size: ");
         }
     }
     return num;
@@ -361,15 +479,18 @@ inline void set_policy_target(TrainingData& data, const std::vector<MoveVisits>&
 
 // フォーマット自動判別
 bool is_hcpe(std::ifstream& ifs) {
-    if (ifs.tellg() % sizeof(HuffmanCodedPosAndEval) == 0) {
+    const auto fileSize = ifs.tellg();
+    if (fileSize >= static_cast<std::streamoff>(sizeof(HuffmanCodedPosAndEval))
+        && fileSize % sizeof(HuffmanCodedPosAndEval) == 0) {
         // 最後のデータがhcpeであるかで判別
         ifs.seekg(-sizeof(HuffmanCodedPosAndEval), std::ios_base::end);
         HuffmanCodedPosAndEval hcpe;
-        ifs.read((char*)&hcpe, sizeof(HuffmanCodedPosAndEval));
-        if (hcpe.hcp.isOK() && hcpe.bestMove16 >= 1 && hcpe.bestMove16 <= 26703) {
+        if (ifs.read((char*)&hcpe, sizeof(HuffmanCodedPosAndEval))
+            && hcpe.hcp.isOK() && hcpe.bestMove16 >= 1 && hcpe.bestMove16 <= 26703) {
             return true;
         }
     }
+    ifs.clear();
     return false;
 }
 
@@ -392,12 +513,17 @@ size_t __load_hcpe3(const std::string& filepath, bool use_average, double a, dou
     std::vector<MoveVisits> candidates;
 
     for (int p = 0; ifs; ++p) {
+        const auto read_error = [&](const char* part) {
+            throw std::runtime_error("failed to read hcpe3 " + std::string(part)
+                + " at " + filepath + "(" + std::to_string(p) + ")");
+        };
         HuffmanCodedPosAndEval3 hcpe3;
-        ifs.read((char*)&hcpe3, sizeof(HuffmanCodedPosAndEval3));
-        if (ifs.eof()) {
-            break;
+        if (!ifs.read((char*)&hcpe3, sizeof(hcpe3)) || hcpe3.moveNum > 513) {
+            if (ifs.eof() && ifs.gcount() == 0) {
+                break;
+            }
+            read_error("header (incomplete or invalid move count)");
         }
-        assert(hcpe3.moveNum <= 513);
 
         // 開始局面
         Position pos;
@@ -410,15 +536,18 @@ size_t __load_hcpe3(const std::string& filepath, bool use_average, double a, dou
 
         for (int i = 0; i < hcpe3.moveNum; ++i) {
             MoveInfo moveInfo;
-            ifs.read((char*)&moveInfo, sizeof(MoveInfo));
-            assert(moveInfo.candidateNum <= 593);
+            if (!ifs.read((char*)&moveInfo, sizeof(moveInfo)) || moveInfo.candidateNum > 593) {
+                read_error("move info (incomplete or invalid candidate count)");
+            }
 
             const Move move = move16toMove((Move)moveInfo.selectedMove16, pos);
 
             // candidateNum==0の手は読み飛ばす
             if (moveInfo.candidateNum > 0) {
                 candidates.resize(moveInfo.candidateNum);
-                ifs.read((char*)candidates.data(), sizeof(MoveVisits) * moveInfo.candidateNum);
+                if (!ifs.read((char*)candidates.data(), sizeof(MoveVisits) * moveInfo.candidateNum)) {
+                    read_error("candidates");
+                }
 
                 // 繰り返しと優越/劣等局面になる手は除く
                 const auto draw = pos.moveIsDraw(move, 16);
@@ -466,37 +595,43 @@ size_t __load_hcpe3(const std::string& filepath, bool use_average, double a, dou
 
 size_t __hcpe3_patch_with_hcpe(const std::string& filepath, size_t& add_len) {
     std::ifstream ifs(filepath, std::ifstream::binary);
-    size_t sum_len = 0;
-    while (ifs) {
-        HuffmanCodedPosAndEval hcpe;
-        ifs.read((char*)&hcpe, sizeof(HuffmanCodedPosAndEval));
-        if (ifs.eof()) {
-            break;
+    std::vector<HuffmanCodedPosAndEval> patches;
+    std::unordered_map<HuffmanCodedPos, std::vector<size_t>> patch_indices;
+    HuffmanCodedPosAndEval hcpe;
+    while (ifs.read(reinterpret_cast<char*>(&hcpe), sizeof(hcpe))) {
+        patches.emplace_back(hcpe);
+        patch_indices.try_emplace(hcpe.hcp);
+    }
+    if (patches.empty()) return 0;
+
+    // パッチ対象の局面だけ索引を作成し、重複局面もすべて更新する。
+    for (size_t i = 0; i < trainingData.size(); ++i) {
+        auto it = patch_indices.find(trainingData[i].hcp);
+        if (it != patch_indices.end()) {
+            it->second.emplace_back(i);
         }
-        bool found = false;
-        const float value = score_to_value((Score)hcpe.eval);
-        for (auto& data : trainingData) {
-            if (data.hcp == hcpe.hcp) {
-                found = true;
-                data.count = 1;
-                data.value = value;
-                data.result = make_result(hcpe.gameResult, hcpe.hcp.color());
-                data.candidates.clear();
-                data.candidates[hcpe.bestMove16] = 1;
-            }
-        }
-        if (!found) {
-            auto& data = trainingData.emplace_back(
-                hcpe.hcp,
-                value,
-                make_result(hcpe.gameResult, hcpe.hcp.color())
-            );
-            data.candidates[hcpe.bestMove16] = 1;
+    }
+
+    for (const auto& hcpe : patches) {
+        auto& indices = patch_indices.at(hcpe.hcp);
+        if (indices.empty()) {
+            indices.emplace_back(trainingData.size());
+            trainingData.emplace_back().hcp = hcpe.hcp;
             ++add_len;
         }
-        ++sum_len;
+
+        const float value = score_to_value((Score)hcpe.eval);
+        const float result = make_result(hcpe.gameResult, hcpe.hcp.color());
+        for (const size_t index : indices) {
+            auto& data = trainingData[index];
+            data.count = 1;
+            data.value = value;
+            data.result = result;
+            data.candidates.clear();
+            data.candidates[hcpe.bestMove16] = 1;
+        }
     }
-    return sum_len;
+    return patches.size();
 }
 
 // load_hcpe3で読み込み済みのtrainingDataから、インデックスを使用してサンプリングする
@@ -525,7 +660,10 @@ void __hcpe3_decode_with_value(const size_t len, char* ndindex, char* ndfeatures
 
 #pragma omp parallel for num_threads(decode_threads) if (decode_threads > 1 && len > 1)
     for (int64_t i = 0; i < len; i++) {
-        const auto& hcpe3 = cache ? (decode_threads > 1 && len > 1 ? get_cache_with_lock(index[i]) : get_cache(index[i])) : trainingData[index[i]];
+        std::optional<TrainingData> cached;
+        const auto& hcpe3 = cache
+            ? cached.emplace(decode_threads > 1 && len > 1 ? get_cache_with_lock(index[i]) : get_cache(index[i]))
+            : trainingData[index[i]];
 
         Position position;
         position.set(hcpe3.hcp);
@@ -577,7 +715,8 @@ double __hcpe3_value_weight_mean(const size_t len, const char* ndindex, double m
 void __hcpe3_get_hcpe(const size_t index, char* ndhcpe) {
     HuffmanCodedPosAndEval* hcpe = reinterpret_cast<HuffmanCodedPosAndEval*>(ndhcpe);
 
-    const auto& hcpe3 = cache ? get_cache(index) : trainingData[index];
+    std::optional<TrainingData> cached;
+    const auto& hcpe3 = cache ? cached.emplace(get_cache(index)) : trainingData[index];
 
     hcpe->hcp = hcpe3.hcp;
     float max_prob = FLT_MIN;
@@ -680,6 +819,133 @@ size_t __load_evalfix(const std::string& filepath) {
 void __hcpe3_prepare_evalfix(char* ndeval, char* ndresult) {
     std::copy(eval.begin(), eval.end(), reinterpret_cast<int*>(ndeval));
     std::copy(result.begin(), result.end(), reinterpret_cast<float*>(ndresult));
+}
+
+// hcpe3キャッシュを局面の重複を処理せずに連結する
+void __hcpe3_concat_cache(const std::vector<std::string>& files, const std::string& out) {
+    if (files.empty()) {
+        throw std::invalid_argument("no input hcpe3 cache files");
+    }
+
+    size_t num_out = 0;
+    for (const auto& filepath : files) {
+        std::ifstream ifs(filepath, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("failed to open hcpe3 cache: " + filepath);
+        }
+
+        size_t num = 0;
+        if (!ifs.read((char*)&num, sizeof(num))) {
+            throw std::runtime_error("failed to read hcpe3 cache header: " + filepath);
+        }
+        if (num > std::numeric_limits<size_t>::max() - num_out) {
+            throw std::runtime_error("too many positions in hcpe3 caches");
+        }
+        num_out += num;
+    }
+    if (num_out > (std::numeric_limits<size_t>::max() - sizeof(num_out)) / sizeof(size_t)) {
+        throw std::runtime_error("hcpe3 cache index is too large");
+    }
+
+    std::ofstream ofs(out, std::ios::binary);
+    if (!ofs) {
+        throw std::runtime_error("failed to open output hcpe3 cache: " + out);
+    }
+    const size_t body_begin = sizeof(num_out) + sizeof(size_t) * num_out;
+    ofs.write((const char*)&num_out, sizeof(num_out));
+    ofs.seekp(body_begin, std::ios_base::beg);
+    if (!ofs) {
+        throw std::runtime_error("failed to initialize output hcpe3 cache: " + out);
+    }
+
+    size_t out_index_pos = sizeof(num_out);
+    std::vector<char> buffer(1024 * 1024);
+    for (const auto& filepath : files) {
+        std::ifstream ifs(filepath, std::ios::binary);
+        if (!ifs) {
+            throw std::runtime_error("failed to open hcpe3 cache: " + filepath);
+        }
+        ifs.seekg(0, std::ios_base::end);
+        const auto end_pos = ifs.tellg();
+        if (end_pos < 0) {
+            throw std::runtime_error("failed to get hcpe3 cache size: " + filepath);
+        }
+        const size_t file_size = static_cast<size_t>(end_pos);
+        ifs.seekg(0, std::ios_base::beg);
+
+        size_t num = 0;
+        if (!ifs.read((char*)&num, sizeof(num))) {
+            throw std::runtime_error("failed to read hcpe3 cache header: " + filepath);
+        }
+        if (file_size < sizeof(num) || num > (file_size - sizeof(num)) / sizeof(size_t)) {
+            throw std::runtime_error("invalid hcpe3 cache index size: " + filepath);
+        }
+
+        const size_t data_begin = sizeof(num) + sizeof(size_t) * num;
+        std::vector<size_t> cache_pos(num + 1);
+        if (!ifs.read((char*)cache_pos.data(), sizeof(size_t) * num)) {
+            throw std::runtime_error("failed to read hcpe3 cache index: " + filepath);
+        }
+        cache_pos[num] = file_size;
+        if (num == 0) {
+            if (file_size != data_begin) {
+                throw std::runtime_error("invalid empty hcpe3 cache: " + filepath);
+            }
+            continue;
+        }
+        for (size_t i = 0; i < num; ++i) {
+            if (cache_pos[i] < data_begin || cache_pos[i] > cache_pos[i + 1]
+                || cache_pos[i + 1] > file_size) {
+                throw std::runtime_error("invalid hcpe3 cache index: " + filepath);
+            }
+            const size_t record_size = cache_pos[i + 1] - cache_pos[i];
+            if (record_size < sizeof(Hcpe3CacheBody)
+                || (record_size - sizeof(Hcpe3CacheBody)) % sizeof(Hcpe3CacheCandidate) != 0) {
+                throw std::runtime_error("invalid hcpe3 cache record size: " + filepath);
+            }
+        }
+
+        const size_t input_body_begin = cache_pos[0];
+        const auto out_body_pos_raw = ofs.tellp();
+        if (out_body_pos_raw < 0) {
+            throw std::runtime_error("failed to get output hcpe3 cache position: " + out);
+        }
+        const size_t out_body_pos = static_cast<size_t>(out_body_pos_raw);
+        for (size_t i = 0; i < num; ++i) {
+            const size_t relative_pos = cache_pos[i] - input_body_begin;
+            if (relative_pos > std::numeric_limits<size_t>::max() - out_body_pos) {
+                throw std::runtime_error("output hcpe3 cache is too large: " + out);
+            }
+            cache_pos[i] = out_body_pos + relative_pos;
+        }
+
+        ofs.seekp(out_index_pos, std::ios_base::beg);
+        ofs.write((const char*)cache_pos.data(), sizeof(size_t) * num);
+        out_index_pos += sizeof(size_t) * num;
+        ofs.seekp(out_body_pos, std::ios_base::beg);
+
+        ifs.seekg(input_body_begin, std::ios_base::beg);
+        size_t remaining = file_size - input_body_begin;
+        while (remaining > 0) {
+            const size_t size = std::min(remaining, buffer.size());
+            if (!ifs.read(buffer.data(), size)) {
+                throw std::runtime_error("failed to read hcpe3 cache body: " + filepath);
+            }
+            ofs.write(buffer.data(), size);
+            if (!ofs) {
+                throw std::runtime_error("failed to write output hcpe3 cache: " + out);
+            }
+            remaining -= size;
+        }
+    }
+
+    if (out_index_pos != body_begin) {
+        throw std::runtime_error("unexpected output hcpe3 cache index size: " + out);
+    }
+    ofs.close();
+    if (!ofs) {
+        throw std::runtime_error("failed to finalize output hcpe3 cache: " + out);
+    }
 }
 
 // 2つのhcpe3キャッシュをマージする
@@ -814,6 +1080,93 @@ void __hcpe3_merge_cache(const std::string& file1, const std::string& file2, con
     assert(ofs.tellp() == out_pos[0]);
 
     std::cout << "out position num = " << num_out << std::endl;
+}
+
+// hcpe3キャッシュを指定数に分割する
+void __hcpe3_split_cache(const std::string& file, const std::string& out, const size_t num_split) {
+    if (num_split == 0) {
+        throw std::invalid_argument("num_split must be greater than zero");
+    }
+
+    std::ifstream cache(file, std::ios::binary);
+    if (!cache) {
+        throw std::runtime_error("failed to open hcpe3 cache: " + file);
+    }
+
+    cache.seekg(0, std::ios_base::end);
+    const auto end_pos = cache.tellg();
+    if (end_pos < 0) {
+        throw std::runtime_error("failed to get hcpe3 cache size: " + file);
+    }
+    const size_t file_size = static_cast<size_t>(end_pos);
+    cache.seekg(0, std::ios_base::beg);
+
+    size_t num = 0;
+    if (!cache.read((char*)&num, sizeof(num))) {
+        throw std::runtime_error("failed to read hcpe3 cache header: " + file);
+    }
+    if (num > (file_size - std::min(file_size, sizeof(num))) / sizeof(size_t)) {
+        throw std::runtime_error("invalid hcpe3 cache index size: " + file);
+    }
+
+    std::vector<size_t> cache_pos(num + 1);
+    if (!cache.read((char*)cache_pos.data(), sizeof(size_t) * num)) {
+        throw std::runtime_error("failed to read hcpe3 cache index: " + file);
+    }
+    cache_pos[num] = file_size;
+
+    const size_t data_begin = sizeof(num) + sizeof(size_t) * num;
+    for (size_t i = 0; i < num; ++i) {
+        if (cache_pos[i] < data_begin || cache_pos[i] > cache_pos[i + 1] || cache_pos[i + 1] > file_size) {
+            throw std::runtime_error("invalid hcpe3 cache index order: " + file);
+        }
+    }
+
+    const auto extension_pos = out.find_last_of('.');
+    const auto separator_pos = out.find_last_of("/\\\\");
+    const bool has_extension = extension_pos != std::string::npos
+        && (separator_pos == std::string::npos || extension_pos > separator_pos);
+    const std::string base = has_extension ? out.substr(0, extension_pos) : out;
+    const std::string extension = has_extension ? out.substr(extension_pos) : "";
+
+    for (size_t split = 0; split < num_split; ++split) {
+        const size_t begin = num * split / num_split;
+        const size_t end = num * (split + 1) / num_split;
+        const size_t split_num = end - begin;
+
+        std::ostringstream path;
+        path << base << '-' << std::setfill('0') << std::setw(3) << split + 1 << extension;
+        std::ofstream ofs(path.str(), std::ios::binary);
+        if (!ofs) {
+            throw std::runtime_error("failed to open output hcpe3 cache: " + path.str());
+        }
+
+        ofs.seekp(sizeof(split_num) + sizeof(size_t) * split_num, std::ios_base::beg);
+        std::vector<size_t> out_pos;
+        out_pos.reserve(split_num);
+        std::vector<char> buffer;
+        for (size_t i = begin; i < end; ++i) {
+            const size_t size = cache_pos[i + 1] - cache_pos[i];
+            buffer.resize(size);
+            cache.seekg(cache_pos[i], std::ios_base::beg);
+            if (!cache.read(buffer.data(), size)) {
+                throw std::runtime_error("failed to read hcpe3 cache body: " + file);
+            }
+            out_pos.emplace_back(static_cast<size_t>(ofs.tellp()));
+            ofs.write(buffer.data(), size);
+            if (!ofs) {
+                throw std::runtime_error("failed to write hcpe3 cache body: " + path.str());
+            }
+        }
+
+        ofs.seekp(0, std::ios_base::beg);
+        ofs.write((const char*)&split_num, sizeof(split_num));
+        ofs.write((const char*)out_pos.data(), sizeof(size_t) * split_num);
+        if (!ofs) {
+            throw std::runtime_error("failed to write hcpe3 cache index: " + path.str());
+        }
+        std::cout << path.str() << " position num = " << split_num << std::endl;
+    }
 }
 
 // キャッシュの方策と価値をモデルで再評価して加重平均を求める
@@ -960,36 +1313,35 @@ void __hcpe3_reserve_train_data(unsigned int size) {
 
 template<typename T>
 void printStat(std::vector<T>& values) {
+    std::cout << "\tcount " << values.size() << "\n";
+    if (values.empty()) return;
+
     auto sum = std::accumulate(values.begin(), values.end(), 0.0);
     const auto mean = (double)sum / values.size();
 
     double variance = std::accumulate(values.begin(), values.end(), 0.0, [mean](double sum, double value) { return sum + std::pow(value - mean, 2); }) / values.size();
     const auto std = std::sqrt(variance);
 
-    const auto min = *std::min_element(values.begin(), values.end());
-    const auto max = *std::max_element(values.begin(), values.end());
-
     std::sort(values.begin(), values.end());
 
-    const auto percentile = [](const std::vector<T>& values, const double q) {
-        double q_index = (values.size() - 1) * q;
-        size_t q_low = static_cast<size_t>(q_index);
-        size_t q_high = q_low + 1;
+    const auto percentile = [&values](const double q) {
+        const double q_index = (values.size() - 1) * q;
+        const size_t q_low = static_cast<size_t>(q_index);
+        const size_t q_high = std::min(q_low + 1, values.size() - 1);
         return values[q_low] + (q_index - q_low) * (values[q_high] - values[q_low]);
     };
 
-    std::cout << "\tcount " << values.size() << "\n";
     std::cout << "\tmean  " << std::fixed << std::setprecision(4) << mean << "\n";
-    std::cout << "\tstd   " << std::fixed << std::setprecision(4) << std << "\n";
-    std::cout << "\tmin   " << min << "\n";
-    std::cout << "\t25%   " << std::fixed << std::setprecision(4) << percentile(values, 0.25) << "\n";
-    std::cout << "\t50%   " << std::fixed << std::setprecision(4) << percentile(values, 0.5) << "\n";
-    std::cout << "\t75%   " << std::fixed << std::setprecision(4) << percentile(values, 0.75) << "\n";
-    std::cout << "\tmax   " << max << std::endl;
+    std::cout << "\tstd   " << std << "\n";
+    std::cout << "\tmin   " << values.front() << "\n";
+    std::cout << "\t25%   " << percentile(0.25) << "\n";
+    std::cout << "\t50%   " << percentile(0.5) << "\n";
+    std::cout << "\t75%   " << percentile(0.75) << "\n";
+    std::cout << "\tmax   " << values.back() << std::endl;
 }
 
 void __hcpe3_stat_cache() {
-    const auto size = cache_pos.size() - 1;
+    const auto size = __hcpe3_get_cache_num();
 
     std::vector<int> counts;
     counts.reserve(size);
@@ -1300,6 +1652,25 @@ void hcpe3_add_suffixes(
     }
 }
 
+void hcpe3_remove_suffixes(
+    std::unordered_multimap<Hcpe3SuffixKey, Hcpe3SuffixLocation, Hcpe3SuffixKeyHash>& suffixIndex,
+    const std::vector<Hcpe3MergedGame>& games,
+    const size_t gameIndex) {
+    const auto& game = games[gameIndex];
+    const auto hashes = hcpe3_suffix_hashes(game);
+    for (size_t offset = 0; offset < game.moves.size(); ++offset) {
+        const auto range = suffixIndex.equal_range(hcpe3_make_suffix_key(game, hashes, offset));
+        for (auto it = range.first; it != range.second;) {
+            if (it->second.gameIndex == gameIndex) {
+                it = suffixIndex.erase(it);
+            }
+            else {
+                ++it;
+            }
+        }
+    }
+}
+
 bool hcpe3_find_existing_suffix(
     const Hcpe3ParsedGame& parsed,
     const std::vector<uint64_t>& parsedHashes,
@@ -1371,7 +1742,9 @@ void hcpe3_add_game(
             continue;
         }
         hcpe3_merge_merged_into_merged(newGame, offset, games[gameIndex]);
-        games[gameIndex].active = false;
+        hcpe3_remove_suffixes(suffixIndex, games, gameIndex);
+        // スロットを残したまま無効化・解放し、他のgameIndexを維持する。
+        games[gameIndex] = Hcpe3MergedGame{};
     }
 
     const size_t newIndex = games.size();

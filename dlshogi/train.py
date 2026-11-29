@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from torch.optim.swa_utils import AveragedModel, update_bn
 
 from dlshogi.common import *
-from dlshogi.network.policy_value_network import policy_value_network
+from dlshogi.network.policy_value_network import policy_value_network, compile_model
 from dlshogi.optim import build_optimizer
 from dlshogi import serializers
 from dlshogi.data_loader import Hcpe3DataLoader
@@ -24,11 +24,12 @@ import math
 
 import logging
 
-def resolve_spec(spec, default_module):
+def resolve_spec(spec, default_module, names=None):
+    """Resolve a CLI expression using train.py globals and explicitly supplied names."""
     if not spec.endswith(')'):
         spec += '()'
     name, arguments = spec.split('(', 1)
-    kwargs = eval(f'dict({arguments[:-1]})', globals())
+    kwargs = eval(f'dict({arguments[:-1]})', globals(), dict(names or {}))
     if '.' in name:
         module_name, name = name.rsplit('.', 1)
         default_module = importlib.import_module(module_name)
@@ -153,12 +154,15 @@ def main(*argv):
         model.activation_checkpoint = True
     model.to(device)
 
-    def create_optimizer(spec, model_params):
+    def create_optimizer(spec, params):
         optimizer_class, optimizer_args = resolve_spec(spec, optim)
-        optimizer_args.setdefault('lr', args.lr)
+
+        # lr / weight_decay written in the spec take precedence over --lr / --weight_decay
+        optimizer_args.setdefault("lr", args.lr)
         if args.weight_decay >= 0:
-            optimizer_args.setdefault('weight_decay', args.weight_decay)
-        optimizer = optimizer_class(model_params, **optimizer_args)
+            optimizer_args.setdefault("weight_decay", args.weight_decay)
+
+        optimizer = optimizer_class(params, **optimizer_args)
         if not isinstance(optimizer, torch.optim.Optimizer):
             raise TypeError(f"Invalid optimizer type: {type(optimizer)}. Must be a subclass of torch.optim.Optimizer")
         return optimizer
@@ -166,20 +170,17 @@ def main(*argv):
     routes = {}
     for route in args.param_optimizer:
         tag, _, spec = route.partition('=')
-        if not tag.isidentifier() or not spec or tag in routes:
-            parser.error(f'invalid or duplicate --param_optimizer: {route}')
+        if not tag.isidentifier() or not spec:
+            parser.error(f'--param_optimizer must be TAG=OPTIMIZER: {route}')
+        if tag in routes:
+            parser.error(f'--param_optimizer: duplicate tag {tag}')
         routes[tag] = spec
     optimizer = build_optimizer(model, create_optimizer, args.optimizer, routes)
 
     def create_scheduler(scheduler_str, optimizer):
-        scheduler_name, scheduler_args = scheduler_str.split('(', 1)
-        scheduler_args = eval(f'dict({scheduler_args.rstrip(")")})')
-        if '.' in scheduler_name:
-            module_name, class_name = scheduler_name.rsplit('.', 1)
-            module = importlib.import_module(module_name)
-            scheduler_class = getattr(module, class_name)
-        else:
-            scheduler_class = getattr(optim.lr_scheduler, scheduler_name)
+        scheduler_class, scheduler_args = resolve_spec(
+            scheduler_str, optim.lr_scheduler, {"optimizer": optimizer}
+        )
 
         scheduler = scheduler_class(optimizer, **scheduler_args)
         if not isinstance(scheduler, torch.optim.lr_scheduler.LRScheduler):
@@ -234,12 +235,14 @@ def main(*argv):
                     # 到達時に初期modelと学習済みmodelが混ざり、policy/valueが壊れる。
                     swa_model.module.load_state_dict(model.state_dict())
             if not args.reset_optimizer:
+                # Each group's configured lr (--lr or an lr written in the optimizer spec)
+                configured = [(group['lr'], group.get('weight_decay')) for group in optimizer.param_groups]
                 optimizer.load_state_dict(checkpoint['optimizer'])
                 if not args.lr_scheduler:
-                    for param_group in optimizer.param_groups:
-                        param_group['lr'] = args.lr
+                    for param_group, (lr, weight_decay) in zip(optimizer.param_groups, configured):
+                        param_group['lr'] = lr
                         if args.weight_decay >= 0:
-                            param_group['weight_decay'] = args.weight_decay
+                            param_group['weight_decay'] = weight_decay
             if args.use_amp and 'scaler' in checkpoint:
                 scaler.load_state_dict(checkpoint['scaler'])
             if args.lr_scheduler and not args.reset_scheduler and 'scheduler' in checkpoint:
@@ -679,7 +682,8 @@ def main(*argv):
 
     # save model
     if args.model:
-        if args.use_swa and epoch >= args.swa_start_epoch:
+        use_swa_model = args.use_swa and swa_model.n_averaged.item() > 0
+        if use_swa_model:
             logging.info('Updating batch normalization')
             update_batch_normalization(swa_model)
 
@@ -694,7 +698,7 @@ def main(*argv):
 
         model_path = args.model.format(**{'epoch':epoch, 'step':t})
         logging.info('Saving the model to {}'.format(model_path))
-        serializers.save_npz(model_path, swa_model.module if args.use_swa and epoch >= args.swa_start_epoch else model)
+        serializers.save_npz(model_path, swa_model.module if use_swa_model else model)
 
 if __name__ == '__main__':
     main(*sys.argv[1:])
