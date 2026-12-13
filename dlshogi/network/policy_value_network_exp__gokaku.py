@@ -25,9 +25,12 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        # Accumulating the squared mean in FP32 avoids BF16/FP16 overflow.
-        inv_rms = torch.rsqrt(x.float().square().mean(dim=-1, keepdim=True) + self.eps)
-        return (x.float() * inv_rms * (1.0 + self.gamma.float())).to(x.dtype)
+        # Keep FP32 accumulation while using the fused CUDA implementation. The
+        # legacy ONNX exporter does not support aten::rms_norm.
+        if torch.onnx.is_in_onnx_export():
+            inv_rms = torch.rsqrt(x.float().square().mean(dim=-1, keepdim=True) + self.eps)
+            return (x.float() * inv_rms * (1.0 + self.gamma.float())).to(x.dtype)
+        return F.rms_norm(x.float(), self.gamma.shape, 1.0 + self.gamma.float(), self.eps).to(x.dtype)
 
 
 class Rotary2D(nn.Module):
@@ -73,7 +76,9 @@ class DepthwiseGatedMLP(nn.Module):
 
     def forward(self, x):
         h = self.norm1(x)
-        h = F.silu(self.value(h)) * self.gate(h)
+        # One matrix multiplication, while retaining separate Muon parameters.
+        value, gate = F.linear(h, torch.cat((self.value.weight, self.gate.weight))).chunk(2, dim=-1)
+        h = F.silu(value) * gate
         h = h.transpose(1, 2).reshape(-1, self.conv.in_channels, 9, 9)
         h = self.conv(h).flatten(2).transpose(1, 2)
         return self.norm2(self.out(h))
@@ -100,15 +105,17 @@ class GatedAttention(nn.Module):
 
     def forward(self, x):
         h = self.norm(x)
-        q, k = self.encoding(self._split_heads(self.query(h)), self._split_heads(self.key(h)))
-        v = self._split_heads(self.value(h))
+        q, k, v, gate = F.linear(h, torch.cat((self.query.weight, self.key.weight,
+                                               self.value.weight, self.gate.weight))).chunk(4, dim=-1)
+        q, k = self.encoding(self._split_heads(q), self._split_heads(k))
+        v = self._split_heads(v)
         if torch.onnx.is_in_onnx_export():
             weights = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim), dim=-1)
             out = torch.matmul(weights, v)
         else:
             out = F.scaled_dot_product_attention(q, k, v)
         out = out.transpose(1, 2).reshape(-1, 81, self.inner)
-        return self.out(out * torch.sigmoid(self.gate(h)))
+        return self.out(out * torch.sigmoid(gate))
 
 
 class TransformerBlock(nn.Module):
@@ -158,6 +165,16 @@ class PolicyValueNetwork(nn.Module):
     def no_weight_decay(self):
         return {name for name, _ in self.named_parameters()
                 if name.endswith(('.bias', '.gamma', 'head_gamma', 'head_beta', '.frequencies'))}
+
+    def compile_training_blocks(self, **kwargs):
+        """Compile the repeated trunk without unrolling the entire network.
+
+        Assigning the compiled callable to each block's forward keeps the model
+        and optimizer state dictionaries unchanged. Inductor can reuse its
+        compiled graph for the other blocks with the same shape.
+        """
+        for block in self.blocks:
+            block.forward = torch.compile(block.forward, **kwargs)
 
     def forward(self, x1, x2):
         # All dlshogi features2 planes are constant across the 9x9 board.
